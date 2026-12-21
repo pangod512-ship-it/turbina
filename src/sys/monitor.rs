@@ -5,9 +5,12 @@ use sysinfo::{
 };
 use windows::core::PCWSTR;
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
-    PDH_FMT, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
+    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
+use super::gpu::GpuSensors;
+use super::GpuStatus;
 
 const PDH_FMT_NOCAP100_FLAG: u32 = 0x0000_8000;
 
@@ -39,10 +42,14 @@ pub fn is_critical(name: &str, pid: u32) -> bool {
     CRITICAL_NAMES.contains(&lower.as_str())
 }
 
-/// Contador de rendimiento del procesador (PDH), abierto una sola vez.
+/// Contadores PDH abiertos una sola vez: rendimiento del procesador (para los
+/// MHz reales) y temperatura de las zonas térmicas ACPI (para la CPU).
+/// Ninguno requiere administrador. Los nombres de zona cambian entre equipos,
+/// por eso la temperatura usa el comodín `(*)` y se toma la zona más caliente.
 struct PerfCounter {
     query: PDH_HQUERY,
-    counter: PDH_HCOUNTER,
+    perf: Option<PDH_HCOUNTER>,
+    thermal: Option<PDH_HCOUNTER>,
 }
 
 // SAFETY: los handles PDH solo se usan desde un hilo a la vez (`&mut Monitor`).
@@ -56,31 +63,66 @@ impl PerfCounter {
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
                 return None;
             }
-            let path = windows::core::w!("\\Processor Information(_Total)\\% Processor Performance");
-            let mut counter = PDH_HCOUNTER::default();
-            if PdhAddEnglishCounterW(query, path, 0, &mut counter) != 0 {
+            let add = |path: PCWSTR| {
+                let mut counter = PDH_HCOUNTER::default();
+                (PdhAddEnglishCounterW(query, path, 0, &mut counter) == 0).then_some(counter)
+            };
+            let perf = add(windows::core::w!("\\Processor Information(_Total)\\% Processor Performance"));
+            let thermal = add(windows::core::w!("\\Thermal Zone Information(*)\\Temperature"));
+            if perf.is_none() && thermal.is_none() {
                 PdhCloseQuery(query);
                 return None;
             }
-            // Primera muestra: el contador necesita dos lecturas.
+            // Primera muestra: los contadores de tasa necesitan dos lecturas.
             PdhCollectQueryData(query);
-            Some(Self { query, counter })
+            Some(Self { query, perf, thermal })
         }
+    }
+
+    /// Toma una muestra de todos los contadores. Llamar antes de leerlos.
+    fn collect(&self) -> bool {
+        // SAFETY: consulta válida mientras `self` viva.
+        unsafe { PdhCollectQueryData(self.query) == 0 }
     }
 
     /// Porcentaje de rendimiento (100 = frecuencia base; >100 = turbo).
     fn read_percent(&self) -> Option<f64> {
-        // SAFETY: handles válidos mientras `self` viva; estructura de salida local.
+        let counter = self.perf?;
+        // SAFETY: handle válido mientras `self` viva; estructura de salida local.
         unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
             let mut value = PDH_FMT_COUNTERVALUE::default();
             let fmt = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100_FLAG);
-            if PdhGetFormattedCounterValue(self.counter, fmt, None, &mut value) != 0 || value.CStatus != 0 {
+            if PdhGetFormattedCounterValue(counter, fmt, None, &mut value) != 0 || value.CStatus != 0 {
                 return None;
             }
             Some(value.Anonymous.doubleValue)
+        }
+    }
+
+    /// Temperatura más alta de las zonas térmicas, en °C.
+    fn read_thermal_c(&self) -> Option<f32> {
+        let counter = self.thermal?;
+        let mut size = 0u32;
+        let mut count = 0u32;
+        // SAFETY: primera llamada sin buffer para conocer el tamaño; luego un
+        // buffer alineado de al menos `size` bytes que vive durante la lectura.
+        unsafe {
+            let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
+            if st != PDH_MORE_DATA || size == 0 {
+                return None;
+            }
+            let item = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![Default::default(); (size as usize).div_ceil(item)];
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(buf.as_mut_ptr())) != 0 {
+                return None;
+            }
+            buf.iter()
+                .take(count as usize)
+                .filter(|i| i.FmtValue.CStatus == 0)
+                // El contador viene en Kelvin.
+                .map(|i| (i.FmtValue.Anonymous.doubleValue - 273.15) as f32)
+                .filter(|c| (1.0..150.0).contains(c))
+                .reduce(f32::max)
         }
     }
 }
@@ -100,6 +142,7 @@ pub struct Monitor {
     sys: Option<System>,
     disks: Option<Disks>,
     perf: Option<PerfCounter>,
+    gpus: GpuSensors,
     cpu_name: String,
     cpu_base_mhz: u32,
     cores_physical: usize,
@@ -125,6 +168,7 @@ impl Monitor {
             sys,
             disks: Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage()).ok(),
             perf: PerfCounter::open(),
+            gpus: GpuSensors::new(),
             cpu_name,
             cpu_base_mhz,
             cores_physical: System::physical_core_count().unwrap_or(0),
@@ -149,11 +193,20 @@ impl Monitor {
             snap.ram_used_bytes = sys.used_memory();
             snap.cpu_usage_pct = sys.global_cpu_usage().clamp(0.0, 100.0);
         }
-        if let Some(pct) = self.perf.as_ref().and_then(PerfCounter::read_percent) {
-            if pct > 0.0 && self.cpu_base_mhz > 0 {
-                snap.cpu_current_mhz = (self.cpu_base_mhz as f64 * pct / 100.0).round() as u32;
+        if let Some(perf) = self.perf.as_ref().filter(|p| p.collect()) {
+            if let Some(pct) = perf.read_percent() {
+                if pct > 0.0 && self.cpu_base_mhz > 0 {
+                    snap.cpu_current_mhz = (self.cpu_base_mhz as f64 * pct / 100.0).round() as u32;
+                }
             }
+            snap.cpu_temp_c = perf.read_thermal_c();
         }
+        snap.gpus = self
+            .gpus
+            .temperatures()
+            .into_iter()
+            .map(|(name, temp_c)| GpuStatus { name, temp_c })
+            .collect();
         if let Some(disks) = self.disks.as_mut() {
             disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
             snap.disks = disks
@@ -230,6 +283,10 @@ mod tests {
         assert!(s.cpu_threads > 0);
         assert!((0.0..=100.0).contains(&s.cpu_usage_pct));
         assert!(!s.disks.is_empty());
+        println!("CPU temp: {:?} | GPUs: {:?}", s.cpu_temp_c, s.gpus);
+        if let Some(t) = s.cpu_temp_c {
+            assert!((1.0..150.0).contains(&t));
+        }
         let p = m.processes();
         assert!(!p.is_empty());
         assert!(p.windows(2).all(|w| w[0].mem_bytes >= w[1].mem_bytes));

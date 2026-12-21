@@ -1,6 +1,7 @@
 //! Interfaz egui. Solo usa `crate::sys` a través de sus funciones públicas.
 
 mod cleanup;
+mod equipo;
 mod home;
 mod processes;
 mod services;
@@ -17,7 +18,8 @@ use widgets::{Task, ACCENT, BG, CARD, DANGER, ERR_THREAD, OK, PANEL};
 
 const HISTORY_LEN: usize = 60;
 
-pub fn run() -> eframe::Result<()> {
+/// `start_minimized`: la app se abre minimizada (la usa el inicio con Windows).
+pub fn run(start_minimized: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Turbina")
@@ -28,9 +30,21 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         "Turbina",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let hwnd = match cc.window_handle().map(|w| w.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+                _ => None,
+            };
+            if let Some(h) = hwnd {
+                if start_minimized {
+                    // Antes del primer cuadro: la ventana nunca llega a verse abierta.
+                    sys::memory::minimize_window(h);
+                }
+                sys::memory::trim_when_minimized(h);
+            }
             widgets::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(start_minimized, hwnd)))
         }),
     )
 }
@@ -92,10 +106,11 @@ enum Tab {
     Startup,
     Cleanup,
     Services,
+    Equipo,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Home, Tab::Processes, Tab::Startup, Tab::Cleanup, Tab::Services];
+    const ALL: [Tab; 6] = [Tab::Home, Tab::Processes, Tab::Startup, Tab::Cleanup, Tab::Services, Tab::Equipo];
 
     fn label(self) -> &'static str {
         match self {
@@ -104,6 +119,7 @@ impl Tab {
             Tab::Startup => "Inicio de Windows",
             Tab::Cleanup => "Limpieza",
             Tab::Services => "Servicios",
+            Tab::Equipo => "Equipo",
         }
     }
 }
@@ -117,11 +133,19 @@ struct App {
     startup: startup::StartupTab,
     cleanup: cleanup::CleanupTab,
     services: services::ServicesTab,
+    equipo: equipo::EquipoTab,
     relaunch: Task<anyhow::Result<()>>,
+    /// Arranque minimizado (inicio con Windows): se comprueba en los primeros
+    /// cuadros que la ventana quedó minimizada y, si no, se reintenta.
+    minimize_on_start: bool,
+    hwnd: Option<isize>,
+    started: Instant,
+    /// Último estado conocido de la ventana, para detectar el paso a minimizada.
+    was_minimized: bool,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(start_minimized: bool, hwnd: Option<isize>) -> Self {
         let mut monitor = Monitor::new();
         let snap = monitor.refresh();
         let mut shared = Shared {
@@ -142,7 +166,12 @@ impl App {
             startup: Default::default(),
             cleanup: Default::default(),
             services: Default::default(),
+            equipo: Default::default(),
             relaunch: Task::idle(),
+            minimize_on_start: start_minimized,
+            hwnd,
+            started: Instant::now(),
+            was_minimized: false,
         }
     }
 }
@@ -171,6 +200,37 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        if self.minimize_on_start {
+            // eframe muestra la ventana tras el primer cuadro; si eso la
+            // restauró, se vuelve a minimizar. Solo durante los primeros 3 s:
+            // después, si el usuario la abre, se queda abierta.
+            if self.started.elapsed() > Duration::from_secs(3) {
+                self.minimize_on_start = false;
+            } else {
+                match self.hwnd {
+                    Some(h) if !sys::memory::is_window_minimized(h) => sys::memory::minimize_window(h),
+                    None => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    _ => {}
+                }
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+
+        // Minimizada: no se mide nada ni se pide repintar, así que la app
+        // queda dormida (0 % CPU) hasta que el usuario la vuelva a abrir.
+        // (eframe casi nunca llama aquí estando minimizada; el recorte de
+        // memoria lo hace `sys::memory::trim_when_minimized`).
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        if minimized {
+            self.was_minimized = true;
+            return;
+        }
+        if self.was_minimized {
+            // Al restaurar, el historial tendría un hueco: se reinicia la referencia.
+            self.was_minimized = false;
+            self.last_refresh = Instant::now() - Duration::from_secs(1);
+        }
+
         // Muestreo del sistema: 1 vez por segundo, sin repintado continuo.
         if self.last_refresh.elapsed() >= Duration::from_secs(1) {
             let snap = self.shared.monitor.refresh();
@@ -196,6 +256,7 @@ impl eframe::App for App {
                 Tab::Startup => self.startup.ui(ui, &mut self.shared),
                 Tab::Cleanup => self.cleanup.ui(ui, &mut self.shared),
                 Tab::Services => self.services.ui(ui, &mut self.shared),
+                Tab::Equipo => self.equipo.ui(ui, &mut self.shared),
             });
 
         self.toast(&ctx);

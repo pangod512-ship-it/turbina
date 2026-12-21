@@ -74,6 +74,17 @@ pub fn level_color(frac: f32) -> Color32 {
     }
 }
 
+/// Verde < 65 °C, amarillo < 85 °C, rojo a partir de ahí.
+pub fn temp_color(c: f32) -> Color32 {
+    if c >= 85.0 {
+        DANGER
+    } else if c >= 65.0 {
+        WARN
+    } else {
+        OK
+    }
+}
+
 pub fn bar(ui: &mut Ui, frac: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
     let p = ui.painter();

@@ -74,6 +74,66 @@ fn purge_standby_list() -> bool {
     status >= 0
 }
 
+/// Devuelve a Windows la memoria que esta misma app no está usando. Se llama
+/// al minimizar: la ventana no se dibuja, así que no hace falta tenerla en RAM.
+pub fn trim_self() {
+    // SAFETY: pseudo-handle del propio proceso; no hace falta cerrarlo.
+    unsafe {
+        let _ = EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+    }
+}
+
+/// Minimiza la ventana sin quitarle el foco a lo que el usuario esté usando
+/// (para el arranque con Windows). Más fiable que hacerlo por eframe, cuyo
+/// orden entre "mostrar" y "minimizar" no está garantizado.
+pub fn minimize_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE};
+    // SAFETY: HWND de nuestra propia ventana, recién creada.
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut core::ffi::c_void), SW_SHOWMINNOACTIVE);
+    }
+}
+
+/// true si la ventana está minimizada.
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    // SAFETY: solo consulta el estado de un HWND.
+    unsafe { IsIconic(HWND(hwnd as *mut core::ffi::c_void)).as_bool() }
+}
+
+/// Vigila la ventana y, cuando queda minimizada, devuelve su memoria a Windows.
+///
+/// Hace falta un hilo porque eframe no llama a la app mientras la ventana
+/// está minimizada. El hilo duerme casi siempre: una comprobación barata cada
+/// 3 s, sin coste apreciable de CPU. Termina solo cuando la ventana se cierra.
+pub fn trim_when_minimized(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+    std::thread::Builder::new()
+        .name("trim-minimizada".into())
+        .spawn(move || {
+            let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+            let mut trimmed = false;
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                // SAFETY: solo se consulta el estado de un HWND; si ya no existe, IsWindow da false.
+                let (alive, iconic) = unsafe { (IsWindow(Some(hwnd)).as_bool(), IsIconic(hwnd).as_bool()) };
+                if !alive {
+                    return;
+                }
+                if iconic && !trimmed {
+                    trim_self();
+                    trimmed = true;
+                } else if !iconic {
+                    trimmed = false;
+                }
+            }
+        })
+        .ok();
+}
+
 /// Recorta el working set de todos los procesos accesibles (EmptyWorkingSet).
 /// Si la app corre como admin, además vacía la lista standby.
 /// Bloquea unos segundos: llamar desde un hilo aparte.

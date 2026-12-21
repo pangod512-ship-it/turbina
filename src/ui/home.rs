@@ -69,6 +69,17 @@ impl HomeTab {
             });
 
             card(ui, |ui| {
+                ui.label(widgets::muted("Temperaturas"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 34.0;
+                    temp_item(ui, "CPU", snap.cpu_temp_c, "Sin sensor");
+                    for g in &snap.gpus {
+                        temp_item(ui, &short_gpu_name(&g.name), g.temp_c, "Sin dato / en reposo");
+                    }
+                });
+            });
+
+            card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Impulsar").size(18.0).strong());
@@ -142,6 +153,28 @@ impl HomeTab {
             });
         });
     }
+}
+
+/// Un valor de temperatura con color según lo caliente que está.
+fn temp_item(ui: &mut Ui, label: &str, temp: Option<f32>, missing: &str) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).strong());
+        match temp {
+            Some(t) => {
+                ui.label(RichText::new(format!("{t:.0} °C")).size(24.0).strong().color(widgets::temp_color(t)));
+            }
+            None => {
+                ui.label(RichText::new("—").size(24.0).color(widgets::MUTED));
+                ui.label(widgets::muted(missing).small());
+            }
+        }
+    });
+}
+
+/// "NVIDIA GeForce GTX 1650 Ti" -> "GPU GeForce GTX 1650 Ti"; quita marcas registradas.
+fn short_gpu_name(name: &str) -> String {
+    let n = name.replace("(R)", "").replace("(TM)", "").replace("NVIDIA ", "").replace("AMD ", "");
+    format!("GPU {}", n.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn frac(a: u64, b: u64) -> f32 {
