@@ -83,6 +83,29 @@ pub fn trim_self() {
     }
 }
 
+/// Memoria física (working set) que ocupa ahora esta app, en bytes.
+fn own_working_set() -> usize {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut c = PROCESS_MEMORY_COUNTERS::default();
+    // SAFETY: estructura propia con su tamaño; pseudo-handle del propio proceso.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            &mut c,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    if ok.is_ok() { c.WorkingSetSize } else { 0 }
+}
+
+/// Recorta la memoria propia solo si la ventana está minimizada (tras un
+/// trabajo en segundo plano, para no dejar páginas sueltas en RAM).
+pub fn trim_self_if(hwnd: Option<isize>) {
+    if hwnd.is_some_and(is_window_minimized) {
+        trim_self();
+    }
+}
+
 /// Minimiza la ventana sin quitarle el foco a lo que el usuario esté usando
 /// (para el arranque con Windows). Más fiable que hacerlo por eframe, cuyo
 /// orden entre "mostrar" y "minimizar" no está garantizado.
@@ -123,7 +146,10 @@ pub fn trim_when_minimized(hwnd: isize) {
                 if !alive {
                     return;
                 }
-                if iconic && !trimmed {
+                // Además de al minimizar, se recorta otra vez si algo en segundo
+                // plano (p. ej. la búsqueda de actualizaciones, que despierta
+                // al driver gráfico) vuelve a subir la memoria.
+                if iconic && (!trimmed || own_working_set() > 8 * 1024 * 1024) {
                     trim_self();
                     trimmed = true;
                 } else if !iconic {

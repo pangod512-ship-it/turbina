@@ -44,26 +44,42 @@ nada ni se redibuja, y devuelve su memoria a Windows.
   NVIDIA, AMD e Intel dedicadas. Las integradas no suelen publicarla y una GPU
   dedicada en reposo (portátiles) puede no dar dato.
 
+### Actualizaciones
+
+Turbina busca versiones nuevas en las Releases de este repositorio 1 minuto
+después de arrancar y luego cada 12 horas. Si hay una, avisa arriba de la
+ventana con un botón **Actualizar ahora**. Con "Instalar actualizaciones
+automáticamente" activado (pestaña Equipo, por defecto sí), la instala sola
+en cuanto la ventana está minimizada y se vuelve a abrir minimizada.
+
+La descarga se verifica con el SHA-256 que publica GitHub antes de reemplazar
+nada. La búsqueda usa el cliente HTTPS de Windows (sin librerías extra) y
+sube la RAM unos 3 segundos; después la app vuelve a ~1 MB.
+
 ## Instalar en otro equipo
 
-1. Descarga `turbina.exe` e `install.ps1` de la página **Releases**.
-2. Ponlos en la misma carpeta, clic derecho en `install.ps1` >
-   **Ejecutar con PowerShell** y acepta el aviso de administrador.
+1. Descarga `turbina.exe` de la página **Releases**.
+2. Ábrelo (acepta el aviso de administrador) y pulsa **Instalar** en el aviso
+   de arriba.
 
-Queda en `C:\Program Files\Turbina`, con acceso en el menú Inicio, y se abre
-minimizada en cada inicio de sesión. Para desinstalar:
+Queda en `C:\Program Files\Turbina`, con accesos en el menú Inicio y el
+escritorio, aparece en **Configuración > Aplicaciones instaladas** y se abre
+minimizada en cada inicio de sesión. Si ya está abierta, abrirla otra vez trae
+la ventana al frente en lugar de abrir una segunda copia.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
-```
+Para desinstalar: pestaña **Equipo > Desinstalar Turbina**, o desde
+**Aplicaciones instaladas** de Windows.
 
-También se puede usar sin instalar: doble clic en `turbina.exe`.
+Windows SmartScreen puede avisar la primera vez porque el `.exe` no está
+firmado: **Más información > Ejecutar de todas formas**.
 
 Opciones de línea de comandos:
 
 | Opción | Qué hace |
 |---|---|
 | `--minimized` | Abre minimizada |
+| `--install` | Instala sin ventana (código de salida 0 = bien) |
+| `--uninstall` | Desinstala preguntando; con `--silent`, sin preguntar |
 | `--autostart-on` | Activa el inicio con Windows y sale |
 | `--autostart-off` | Lo quita y sale |
 
@@ -82,18 +98,24 @@ pruebas (no modifican el sistema).
 Estructura:
 
 - `src/sys/`: todo lo que habla con Windows (monitor, temperaturas, hardware,
-  memoria, inicio, limpieza, servicios, elevación).
+  memoria, inicio, limpieza, servicios, elevación, instalación,
+  actualizaciones).
 - `src/ui/`: interfaz con [egui](https://github.com/emilk/egui).
 - `build.rs`: incrusta el manifiesto que pide administrador.
 
 ## Publicar una versión
 
+1. Sube el número en `Cargo.toml` (`version = "0.3.0"`) y haz commit.
+2. Crea y sube la etiqueta con el mismo número:
+
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin main v0.3.0
 ```
 
-GitHub Actions compila y adjunta `turbina.exe` e `install.ps1` a la Release.
+GitHub Actions compila y adjunta `turbina.exe` a la Release. Las copias
+instaladas la detectan solas. El número de `Cargo.toml` debe subir: es el que
+cada copia compara con la Release para saber si hay una nueva.
 
 ## Licencia
 

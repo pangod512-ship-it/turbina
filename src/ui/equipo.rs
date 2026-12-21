@@ -12,6 +12,10 @@ pub struct EquipoTab {
     detect: Option<Task<HardwareInfo>>,
     autostart: Option<bool>,
     autostart_task: Option<Task<anyhow::Result<bool>>>,
+    auto_update: Option<bool>,
+    check: Option<Task<anyhow::Result<Option<sys::update::Release>>>>,
+    uninstall: Option<Task<anyhow::Result<()>>>,
+    confirm_uninstall: bool,
 }
 
 impl EquipoTab {
@@ -72,6 +76,8 @@ impl EquipoTab {
                     }
                 });
             });
+
+            self.turbina_card(ui, sh);
 
             let Some(h) = self.info.clone() else {
                 ui.horizontal(|ui| {
@@ -135,6 +141,95 @@ impl EquipoTab {
         });
         // La batería cambia con el tiempo: refresco suave mientras se ve la pestaña.
         ctx.request_repaint_after(std::time::Duration::from_secs(5));
+    }
+}
+
+impl EquipoTab {
+    /// Versión, actualizaciones y desinstalación.
+    fn turbina_card(&mut self, ui: &mut Ui, sh: &mut Shared) {
+        let ctx = ui.ctx().clone();
+        let check = self.check.get_or_insert_with(Task::idle);
+        if let Some(r) = check.poll() {
+            match sh.take(r) {
+                Some(Some(rel)) => {
+                    sh.info(format!("Hay una versión nueva: {}", rel.version));
+                    *sh.update_found.lock().unwrap_or_else(|e| e.into_inner()) = Some(rel);
+                }
+                Some(None) => sh.info(format!("Tienes la última versión ({}).", sys::update::current_version())),
+                None => {}
+            }
+        }
+        let uninstall = self.uninstall.get_or_insert_with(Task::idle);
+        if let Some(r) = uninstall.poll() {
+            if sh.take(r).is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        let auto = *self.auto_update.get_or_insert_with(sys::update::auto_enabled);
+        let installed = sys::install::is_running_installed();
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Turbina").size(16.0).strong());
+            row(ui, "Versión", sys::update::current_version());
+            let place = if installed {
+                sys::install::install_dir().display().to_string()
+            } else {
+                "Sin instalar (copia suelta)".to_string()
+            };
+            row(ui, "Instalada en", &place);
+
+            ui.horizontal(|ui| {
+                let busy = self.check.as_ref().is_some_and(Task::is_running);
+                if busy {
+                    ui.spinner();
+                    ui.label("Buscando…");
+                } else if ui.button("Buscar actualizaciones").clicked() {
+                    if let Some(t) = self.check.as_mut() {
+                        t.start(&ctx, sys::update::check);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                let mut on = auto;
+                if widgets::toggle(ui, &mut on).changed() {
+                    match sys::update::set_auto(on) {
+                        Ok(()) => self.auto_update = Some(on),
+                        Err(e) => sh.error(format!("{e:#}")),
+                    }
+                }
+                ui.label("Instalar actualizaciones automáticamente");
+            });
+            ui.label(widgets::muted(
+                "Busca versiones nuevas al arrancar y cada 12 horas. Si está activado, la instala sola cuando la ventana está minimizada.",
+            ));
+
+            if installed {
+                ui.add_space(6.0);
+                let busy = self.uninstall.as_ref().is_some_and(Task::is_running);
+                ui.add_enabled_ui(sh.elevated && !busy, |ui| {
+                    if ui.button(RichText::new("Desinstalar Turbina").color(widgets::DANGER)).clicked() {
+                        self.confirm_uninstall = true;
+                    }
+                });
+            }
+        });
+
+        if self.confirm_uninstall {
+            if let Some(yes) = super::confirm_modal(
+                &ctx,
+                "confirmar_desinstalar",
+                "Desinstalar Turbina",
+                "Se quitan el inicio con Windows, los accesos directos y la carpeta de Program Files. La app se cerrará.",
+                "Desinstalar",
+            ) {
+                self.confirm_uninstall = false;
+                if yes {
+                    if let Some(t) = self.uninstall.as_mut() {
+                        t.start(&ctx, sys::install::uninstall);
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -13,11 +13,14 @@ pub mod cleanup;
 pub mod hardware;
 pub mod elevation;
 pub(crate) mod gpu;
+pub(crate) mod http;
+pub mod install;
 pub mod memory;
 pub mod monitor;
 pub mod process;
 pub mod services;
 pub mod startup;
+pub mod update;
 mod winutil;
 
 pub use anyhow::Result;

@@ -86,7 +86,7 @@ fn task_xml(exe: &Path, user: &str) -> String {
 /// Dónde se guarda la ruta del `.exe` registrado en la tarea. La salida de
 /// `schtasks` viene en la página de códigos de consola y rompe rutas con
 /// acentos o "ñ", así que no se compara contra ella.
-const REG_KEY: &str = r"Software\Turbina";
+pub(crate) const REG_KEY: &str = r"Software\Turbina";
 const REG_VALUE: &str = "AutostartExe";
 
 fn task_exists() -> bool {
@@ -120,8 +120,14 @@ fn remember_exe(exe: Option<&Path>) {
     }
 }
 
-/// Activa o quita el inicio automático. Requiere administrador.
+/// Activa o quita el inicio automático de esta copia. Requiere administrador.
 pub fn set_enabled(enabled: bool) -> Result<()> {
+    let exe = std::env::current_exe().context("No se pudo saber dónde está el programa")?;
+    set_enabled_for(&exe, enabled)
+}
+
+/// Como `set_enabled`, pero para el `.exe` indicado (lo usa el instalador).
+pub fn set_enabled_for(exe: &Path, enabled: bool) -> Result<()> {
     if !super::elevation::is_elevated() {
         return Err(anyhow!("Requiere permisos de administrador"));
     }
@@ -135,8 +141,7 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
         return Ok(());
     }
 
-    let exe = std::env::current_exe().context("No se pudo saber dónde está el programa")?;
-    let xml = task_xml(&exe, &current_user());
+    let xml = task_xml(exe, &current_user());
     // schtasks lee el XML en UTF-16 LE con BOM.
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
@@ -149,7 +154,7 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(anyhow!("No se pudo crear el inicio automático. {msg}"));
     }
-    remember_exe(Some(&exe));
+    remember_exe(Some(exe));
     Ok(())
 }
 
