@@ -15,6 +15,7 @@ pub mod monitor;
 pub mod process;
 pub mod services;
 pub mod startup;
+mod winutil;
 
 pub use anyhow::Result;
 
